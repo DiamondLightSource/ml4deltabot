@@ -1,0 +1,7 @@
+{
+  "name": "ml4deltabot",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "remoteUser": "root",
+  "postCreateCommand": "bash .devcontainer/postCreate.sh",
+  "runArgs": ["--device=/dev/net/tun"]
+}
