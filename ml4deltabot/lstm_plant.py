@@ -49,8 +49,8 @@ VOLTAGE_FEATURES = ["voltage_x", "voltage_y", "voltage_z"]
 POSITION_FEATURES = ["position_x", "position_y", "position_z"]
 DERIVED_FEATURES = [
     "velocity_x", "velocity_y", "velocity_z",
-    # "accel_x", "accel_y", "accel_z",
-    # "jerk_x", "jerk_y", "jerk_z",
+    "accel_x", "accel_y", "accel_z",
+    "jerk_x", "jerk_y", "jerk_z",
 ]
 # History input for both plant and controller
 STATE_FEATURES = VOLTAGE_FEATURES + POSITION_FEATURES + DERIVED_FEATURES
@@ -83,6 +83,23 @@ def get_strategy():
             _STRATEGY = tf.distribute.get_strategy()
         print(f"GPUs visible: {len(gpus)}; replicas in sync: {_STRATEGY.num_replicas_in_sync}")
     return _STRATEGY
+
+
+def trim_to_batch(batch_size, *arrays):
+    """Drop the trailing windows that would form a partial last batch.
+
+    MirroredStrategy splits every batch across the GPUs. A last batch with
+    fewer windows than GPUs leaves some replicas empty, and the cuDNN LSTM
+    then fails with "max_seq_length <= 0". Keeping a whole number of batches
+    avoids that; at most batch_size - 1 windows are dropped.
+    """
+    n = len(arrays[0]) // batch_size * batch_size
+    if n == 0:
+        raise ValueError(f"Fewer than one batch ({batch_size}) of windows: {len(arrays[0])}")
+    dropped = len(arrays[0]) - n
+    if dropped:
+        print(f"Dropped {dropped} trailing window(s) to fill whole batches of {batch_size}")
+    return tuple(a[:n] for a in arrays)
 
 # -----------------------------------------------
 # Model
@@ -149,11 +166,13 @@ class WeightedMSE(tf.keras.losses.Loss):
         return {**super().get_config(), "channel_weights": self.channel_weights}
 
 
-def channel_loss_weights(targets, accel_weight=1.0, jerk_weight=1.0):
-    """Loss weight per target: acceleration and jerk scaled, everything else 1."""
+def channel_loss_weights(targets, accel_weight=1.0, jerk_weight=1.0, velocity_weight=1.0):
+    """Loss weight per target: velocity, acceleration and jerk scaled, position 1."""
     weights = []
     for name in targets:
-        if name.startswith("accel_"):
+        if name.startswith("velocity_"):
+            weights.append(velocity_weight)
+        elif name.startswith("accel_"):
             weights.append(accel_weight)
         elif name.startswith("jerk_"):
             weights.append(jerk_weight)
@@ -240,7 +259,11 @@ def prepare_ml_model(
     model_seed,
     model_dropout,
     loss_weights=None,
+    sample_weight_train=None,
+    sample_weight_validation=None,
 ):
+    # sample_weight_*: optional per-window loss weights (e.g. per segment,
+    # see lstm_global.segment_sample_weights). None = every window counts 1.
     # Variables (model, optimizer, loss) must be created inside the scope so
     # they are mirrored on every GPU. fit() splits each batch across replicas.
     strategy = get_strategy()
@@ -291,10 +314,29 @@ def prepare_ml_model(
     log_timestamp(
         f"Model compilation ended; duration: {time.perf_counter() - compile_started:.2f} seconds."
     )
+    if sample_weight_train is None:
+        X_train, X_ref_train, Y_train = trim_to_batch(batch_size, X_train, X_ref_train, Y_train)
+    else:
+        X_train, X_ref_train, Y_train, sample_weight_train = trim_to_batch(
+            batch_size, X_train, X_ref_train, Y_train, sample_weight_train
+        )
+    if sample_weight_validation is None:
+        X_validation, X_ref_validation, Y_validation = trim_to_batch(
+            batch_size, X_validation, X_ref_validation, Y_validation
+        )
+        validation_data = ([X_validation, X_ref_validation], Y_validation)
+    else:
+        X_validation, X_ref_validation, Y_validation, sample_weight_validation = trim_to_batch(
+            batch_size, X_validation, X_ref_validation, Y_validation, sample_weight_validation
+        )
+        validation_data = (
+            [X_validation, X_ref_validation], Y_validation, sample_weight_validation
+        )
     model.fit(
         [X_train, X_ref_train],
         Y_train,
-        validation_data=([X_validation,X_ref_validation], Y_validation),
+        sample_weight=sample_weight_train,
+        validation_data=validation_data,
         epochs=epochs,
         batch_size=batch_size,
         shuffle=False,
@@ -506,16 +548,22 @@ def main():
         help="Keep every N-th training window (1 = all windows)"
     )
     parser.add_argument(
+        "--velocity-weight",
+        type=float,
+        default=1.0,
+        help="Loss weight for velocity targets (position = 1)"
+    )
+    parser.add_argument(
         "--accel-weight",
         type=float,
         default=0.1,
-        help="Loss weight for acceleration targets (position/velocity = 1)"
+        help="Loss weight for acceleration targets (position = 1)"
     )
     parser.add_argument(
         "--jerk-weight",
         type=float,
         default=0.01,
-        help="Loss weight for jerk targets (position/velocity = 1)"
+        help="Loss weight for jerk targets (position = 1)"
     )
     parser.add_argument(
         "--filename",
@@ -577,7 +625,9 @@ def main():
     print(f"Reference features : {reference_features}")
     print(f"Targets            : {targets}")
 
-    loss_weights = channel_loss_weights(targets, args.accel_weight, args.jerk_weight)
+    loss_weights = channel_loss_weights(
+        targets, args.accel_weight, args.jerk_weight, args.velocity_weight
+    )
     print(f"Loss weights       : {dict(zip(targets, loss_weights))}")
 
     n_voltage = len(VOLTAGE_FEATURES)

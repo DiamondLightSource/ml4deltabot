@@ -9,6 +9,7 @@ import numpy as np
 import tensorflow as tf
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from tensorflow.keras.models import Model, load_model
+from tensorflow.keras.callbacks import EarlyStopping
 from tensorflow.keras.layers import (
     Input,
     Dense,
@@ -28,6 +29,7 @@ from lstm_plant import(
     WeightedMSE,
     channel_loss_weights,
     get_strategy,
+    trim_to_batch,
     plot_true_vs_predicted,
     plot_zoom,
     prediction_plot_dirs,
@@ -41,11 +43,13 @@ N_VOLTAGE = len(VOLTAGE_FEATURES)
 
 def plot_controller_predictions(
     closed_loop_model, state_test, ref_test, target_test, targets, segment,
-    zoom=None,
+    zoom=None, batch_size=64,
 ):
     """Desired motion vs the motion the frozen plant predicts for the
     controller's voltages, one plot per target (same layout as lstm_plant)."""
-    prediction = closed_loop_model.predict([state_test, ref_test], verbose=0)
+    prediction = closed_loop_model.predict(
+        [state_test, ref_test], batch_size=batch_size, verbose=0
+    )
     print(f"Test results: {prediction.shape}")
     if not np.all(np.isfinite(prediction)):
         print(
@@ -106,6 +110,11 @@ def run_controller(
     targets=None,
     segment="unknown",
     zoom=None,
+    batch_size=64,
+    plant_units=None,
+    sample_weight_train=None,
+    sample_weight_validation=None,
+    epochs=50,
 ):
     """
     Train an inverse controller through a frozen plant model.
@@ -127,6 +136,15 @@ def run_controller(
 
     The plant only sees voltages as its future input, so the only way to
     lower the loss is to choose voltages that produce the desired motion.
+
+    plant_units: optional {"state", "voltage", "motion": (scale, offset)},
+    used when the controller's data is scaled with its own scaler.
+    "state" and "voltage" map controller units -> plant units; "motion" maps
+    the plant's prediction back to controller units. None = same units.
+
+    sample_weight_train / sample_weight_validation: optional per-window loss
+    weights (e.g. per segment, see lstm_global.segment_sample_weights).
+    None = every window counts 1. The test loss is always unweighted.
     """
 
     print(f"Loading plant model from {model_path}")
@@ -201,13 +219,13 @@ def run_controller(
         ])
 
         x = Dense(
-            32,
+            64,
             activation="relu",
             name="controller_dense_1",
         )(x)
 
         x = Dense(
-            32,
+            64,
             activation="relu",
             name="controller_dense_2",
         )(x)
@@ -237,10 +255,25 @@ def run_controller(
         # -----------------------------------------------------
         # Frozen plant
         # -----------------------------------------------------
+        # The controller may work in different scaled units from the plant
+        # (its own scaler). Convert what goes into the plant to the plant's
+        # units, and the plant's prediction back to the controller's. These
+        # are fixed affine maps, only in the closed loop, never trained.
+        plant_state, plant_voltage = state_input, voltage_output
+        if plant_units is not None:
+            scale, offset = plant_units["state"]
+            plant_state = state_input * scale + offset
+            scale, offset = plant_units["voltage"]
+            plant_voltage = voltage_output * scale + offset
+
         predicted_motion = plant_model([
-            state_input,
-            voltage_output,
+            plant_state,
+            plant_voltage,
         ])
+
+        if plant_units is not None:
+            scale, offset = plant_units["motion"]
+            predicted_motion = predicted_motion * scale + offset
 
         # -----------------------------------------------------
         # Controller + Plant
@@ -262,23 +295,60 @@ def run_controller(
             metrics=["mae"],
         )
 
+    # Whole batches only, so no GPU replica gets an empty slice
+    if sample_weight_train is None:
+        state_train, ref_train, target_train = trim_to_batch(
+            batch_size, state_train, ref_train, target_train
+        )
+    else:
+        state_train, ref_train, target_train, sample_weight_train = trim_to_batch(
+            batch_size, state_train, ref_train, target_train, sample_weight_train
+        )
+    if sample_weight_validation is None:
+        state_validation, ref_validation, target_validation = trim_to_batch(
+            batch_size, state_validation, ref_validation, target_validation
+        )
+        validation_data = ([state_validation, ref_validation], target_validation)
+    else:
+        (state_validation, ref_validation, target_validation,
+         sample_weight_validation) = trim_to_batch(
+            batch_size, state_validation, ref_validation, target_validation,
+            sample_weight_validation,
+        )
+        validation_data = (
+            [state_validation, ref_validation],
+            target_validation,
+            sample_weight_validation,
+        )
+    state_test, ref_test, target_test = trim_to_batch(
+        batch_size, state_test, ref_test, target_test
+    )
+
     history = closed_loop_model.fit(
         [state_train, ref_train],
         target_train,
-        validation_data=(
-            [state_validation, ref_validation],
-            target_validation,
-        ),
-        epochs=50,
-        batch_size=64,
+        sample_weight=sample_weight_train,
+        validation_data=validation_data,
+        epochs=epochs,
+        batch_size=batch_size,
         shuffle=True,
         verbose=2,
-        callbacks=[tf.keras.callbacks.TerminateOnNaN()],
+        callbacks=[
+            tf.keras.callbacks.TerminateOnNaN(),
+            # Same early exit as the plant (lstm_plant.early_stop); a fresh
+            # instance so its best-weights state is not shared.
+            EarlyStopping(
+                monitor="val_mae",
+                patience=10,
+                restore_best_weights=True,
+            ),
+        ],
     )
 
     test_loss = closed_loop_model.evaluate(
         [state_test, ref_test],
         target_test,
+        batch_size=batch_size,
         verbose=2,
     )
 
@@ -287,7 +357,7 @@ def run_controller(
     if targets is not None:
         plot_controller_predictions(
             closed_loop_model, state_test, ref_test, target_test, targets,
-            segment, zoom,
+            segment, zoom, batch_size,
         )
 
     # -----------------------------------------------------
@@ -347,6 +417,20 @@ def main():
     )
 
     parser.add_argument(
+        "--epochs",
+        type=int,
+        default=50,
+        help="Maximum training epochs (early stopping may end sooner)",
+    )
+
+    parser.add_argument(
+        "--batchsize",
+        type=int,
+        default=64,
+        help="Global batch size (split across the GPUs)",
+    )
+
+    parser.add_argument(
         "--filename",
         type=str,
         default=None,
@@ -355,17 +439,24 @@ def main():
     )
 
     parser.add_argument(
+        "--velocity-weight",
+        type=float,
+        default=1.0,
+        help="Loss weight for velocity tracking (position = 1)",
+    )
+
+    parser.add_argument(
         "--accel-weight",
         type=float,
         default=0.1,
-        help="Loss weight for acceleration tracking (position/velocity = 1)",
+        help="Loss weight for acceleration tracking (position = 1)",
     )
 
     parser.add_argument(
         "--jerk-weight",
         type=float,
         default=0.01,
-        help="Loss weight for jerk tracking (position/velocity = 1)",
+        help="Loss weight for jerk tracking (position = 1)",
     )
 
     parser.add_argument(
@@ -401,6 +492,7 @@ def main():
     print(f"Look Back : {look_back}")
     print(f"Horizon   : {horizon}")
     print(f"Stride    : {stride}")
+    print(f"Epochs    : {args.epochs}")
 
     # -----------------------------------------------------
     # Features
@@ -411,7 +503,7 @@ def main():
     targets = MOTION_FEATURES
 
     loss_weights = channel_loss_weights(
-        targets, args.accel_weight, args.jerk_weight
+        targets, args.accel_weight, args.jerk_weight, args.velocity_weight
     )
     print(f"Loss weights: {dict(zip(targets, loss_weights))}")
 
@@ -464,6 +556,8 @@ def main():
         targets=targets,
         segment=dataset_segment,
         zoom=args.zoom,
+        batch_size=args.batchsize,
+        epochs=args.epochs,
     )
 
 

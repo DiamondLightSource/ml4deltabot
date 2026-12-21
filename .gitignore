@@ -1,5 +1,12 @@
 *.txt
 
 .ipynb_checkpoints/
+logs
+*.png
+*.keras
+ml4deltabot/plots
+ml4deltabot/results
+*.csv
+
 
 venv
